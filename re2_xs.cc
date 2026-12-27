@@ -170,6 +170,9 @@ RE2_comp(pTHX_ SV * const pattern, const U32 flags)
 
     RX_WRAPPED(rx_sv) = savepvn(SvPVX(wrapped), SvCUR(wrapped));
     RX_WRAPLEN(rx_sv) = SvCUR(wrapped);
+#if PERL_VERSION > 26 /* before that perl keeps the pointer there */
+    SvLEN_set((SV *)rx_sv, SvCUR(wrapped) + 1);
+#endif
 
     /* Store our private object */
     rx->pprivate = (void *) ri;
