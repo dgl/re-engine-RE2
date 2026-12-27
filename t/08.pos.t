@@ -1,5 +1,5 @@
 #!perl
-use Test::More tests => 19;
+use Test::More tests => 24;
 
 my $str = "foo bar baz";
 my @expected = split / /, $str;
@@ -34,4 +34,28 @@ my @expected = split / /, $str;
   is_deeply \%+, { a => "foo", d => "bar" };
 
   is_deeply qr/(?P<a>\w+) (?P<d>\w+)/->named_captures, { a => 1, d => 2 };
+}
+
+# An empty match is not found again at the same place (GH #16)
+{
+  use re::engine::RE2 -strict => 1;
+
+  my $s = "tood";
+  my @m = $s =~ /a*/g;
+  is scalar(@m), 5;
+
+  my @pos;
+  while ($s =~ /o*/g) {
+    push @pos, pos $s;
+    last if @pos > 10;
+  }
+  is "@pos", "0 3 3 4";
+
+  (my $t = $s) =~ s/a*/-/g;
+  is $t, "-t-o-o-d-";
+
+  is join("|", "aab" =~ /a*/g), "aa||";
+
+  use utf8;
+  is join("|", "\x{100}\x{101}" =~ /ł*/g), "||";
 }

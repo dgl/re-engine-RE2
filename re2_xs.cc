@@ -305,12 +305,33 @@ RE2_exec(pTHX_ REGEXP * const rx, char *stringarg, char *strend,
       return 0;
     }
 
+    const re2::StringPiece subject(strbeg, strend - strbeg);
     bool ok = ri->Match(
-            re2::StringPiece(strbeg, strend - strbeg),
+            subject,
             stringarg - strbeg,
             strend - strbeg,
             RE2::UNANCHORED,
             res, sizeof res / sizeof *res);
+
+    /* minend is how far after stringarg the match must end. Perl uses this
+     * after an empty match, to not get the same one again. RE2 cannot be asked
+     * for a longer match at the same place, so go on from the next character,
+     * as RE2::GlobalReplace does. */
+    if (ok && res[0].data() + res[0].length() < stringarg + minend) {
+        if (stringarg >= strend) {
+            return 0;
+        }
+        char *next = stringarg + (sv && SvUTF8(sv) ? UTF8SKIP(stringarg) : 1);
+        if (next > strend) {
+            next = strend;
+        }
+        ok = ri->Match(
+                subject,
+                next - strbeg,
+                strend - strbeg,
+                RE2::UNANCHORED,
+                res, sizeof res / sizeof *res);
+    }
 
     /* Matching failed */
     if (!ok) {
