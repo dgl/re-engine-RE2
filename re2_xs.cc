@@ -213,6 +213,71 @@ RE2_comp(pTHX_ SV * const pattern, const U32 flags)
     return rx_sv;
 }
 
+/* Set the string that the capture variables read. Perl asks for a copy if the
+ * string could be modified while they are in use. */
+static void
+RE2_set_subject(pTHX_ REGEXP * const rx, SV * const sv, char * const strbeg,
+                const STRLEN len, const U32 flags)
+{
+    regexp * const re = SvANY(rx);
+    bool want_copy = (flags & REXEC_COPY_STR) != 0;
+    char *copied = NULL;
+
+#ifdef REXEC_BORROW_STR
+    /* Perl offers to track changes to the string, which we do not support */
+    if (flags & REXEC_BORROW_STR) {
+        want_copy = true;
+    }
+#endif
+
+#ifdef PERL_ANY_COW
+    /* Share the string buffer if possible. A copy for each match would take
+     * quadratic time in a loop over //g. */
+    SV *shared = NULL;
+
+    if (want_copy && sv && SvPOK(sv) && SvPVX_const(sv) == strbeg
+            && SvCUR(sv) == len) {
+        shared = re->saved_copy;
+        if (shared && SvPVX_const(shared) == strbeg) {
+            SvREFCNT_inc_simple_void_NN(shared);
+        } else if (SvCANCOW(sv)) {
+#ifdef sv_setsv_cow
+            shared = sv_setsv_cow(NULL, sv);
+#else
+            shared = newSV(0);
+            sv_setsv_flags(shared, sv,
+                    SV_NOSTEAL|SV_COW_SHARED_HASH_KEYS|SV_COW_OTHER_PVS);
+            if (!SvPOK(shared) || SvPVX_const(shared) != strbeg) {
+                SvREFCNT_dec_NN(shared);
+                shared = NULL;
+            }
+#endif
+        } else {
+            shared = NULL;
+        }
+    }
+    if (want_copy && !shared) {
+        copied = savepvn(strbeg, len);
+    }
+    SvREFCNT_dec(re->saved_copy);
+    re->saved_copy = shared;
+#else
+    if (want_copy) {
+        copied = savepvn(strbeg, len);
+    }
+#endif
+
+    if (RX_MATCH_COPIED(rx)) {
+        Safefree(re->subbeg);
+        RX_MATCH_COPIED_off(rx);
+    }
+    if (copied) {
+        RX_MATCH_COPIED_on(rx);
+    }
+    re->subbeg = copied ? copied : strbeg;
+    re->sublen = len;
+}
+
 #if PERL_VERSION >= 19
 I32
 RE2_exec(pTHX_ REGEXP * const rx, char *stringarg, char *strend,
@@ -240,20 +305,43 @@ RE2_exec(pTHX_ REGEXP * const rx, char *stringarg, char *strend,
       return 0;
     }
 
+    const re2::StringPiece subject(strbeg, strend - strbeg);
     bool ok = ri->Match(
-            re2::StringPiece(strbeg, strend - strbeg),
+            subject,
             stringarg - strbeg,
             strend - strbeg,
             RE2::UNANCHORED,
             res, sizeof res / sizeof *res);
+
+    /* minend is how far after stringarg the match must end. Perl uses this
+     * after an empty match, to not get the same one again. RE2 cannot be asked
+     * for a longer match at the same place, so go on from the next character,
+     * as RE2::GlobalReplace does. */
+    if (ok && res[0].data() + res[0].length() < stringarg + minend) {
+        if (stringarg >= strend) {
+            return 0;
+        }
+        char *next = stringarg + (sv && SvUTF8(sv) ? UTF8SKIP(stringarg) : 1);
+        if (next > strend) {
+            next = strend;
+        }
+        ok = ri->Match(
+                subject,
+                next - strbeg,
+                strend - strbeg,
+                RE2::UNANCHORED,
+                res, sizeof res / sizeof *res);
+    }
 
     /* Matching failed */
     if (!ok) {
         return 0;
     }
 
-    re->subbeg = strbeg;
-    re->sublen = strend - strbeg;
+    /* In a later iteration of //g perl may still be using the first copy */
+    if (!(flags & REXEC_NOT_FIRST)) {
+        RE2_set_subject(aTHX_ rx, sv, strbeg, strend - strbeg, flags);
+    }
 
     for (U32 i = 0; i <= re->nparens; i++) {
         if(res[i].data()) {
